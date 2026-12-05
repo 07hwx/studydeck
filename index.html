@@ -1344,7 +1344,6 @@ function openImportModal(){
   var body =
     '<div class="seg">' +
       '<button class="seg-b on" data-act="imp-mode" data-m="text">粘贴文字</button>' +
-      '<button class="seg-b" data-act="imp-mode" data-m="image">图片识别</button>' +
       '<button class="seg-b" data-act="imp-mode" data-m="json">备份 / JSON</button>' +
     '</div>' +
     '<div id="impPane"></div>';
@@ -1366,7 +1365,7 @@ function renderImpPane(){
 
   if(impMode === 'text'){
     box.innerHTML =
-      '<div class="hint" style="margin-bottom:12px">从教务系统复制课表文字，每行一门课。先点「解析预览」，确认无误再导入。</div>' +
+      '<div class="hint" style="margin-bottom:12px">两种方式：<b>粘贴文字</b>（从教务系统或课表 App 复制，每行一门课）或 <b>备份 / JSON</b>（粘一份别人给你的课表 JSON）。先点「解析预览」，确认无误再导入。</div>' +
       '<div class="field"><label>粘贴课表文字（每行一门课）</label>' +
         '<textarea class="inp" id="impText" placeholder="格式随便，能认出下面这些就行：&#10;高等数学 周一 1-2节 教A101 张老师&#10;大学物理 周三 3-4节 理B203 1-16周&#10;英语 星期五 5-6节 外语楼302"></textarea></div>' +
       '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
@@ -1389,32 +1388,9 @@ function renderImpPane(){
     return;
   }
 
-  box.innerHTML =
-    '<div class="hint" style="margin-bottom:12px">选一张课表截图或照片。识别全程在这台设备上完成，图片不会上传到任何服务器。</div>' +
-    '<label class="drop" for="ocrFile"><b>📷 选择课表图片</b><span>截图、拍照都行，字大一点更准</span></label>' +
-    '<input type="file" id="ocrFile" accept="image/*" style="display:none">' +
-    '<div id="ocrPrev"></div>' +
-    '<div id="ocrProg" hidden><div class="prog"><i id="ocrBarI"></i></div><div class="hint" id="ocrMsg"></div></div>' +
-    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0">' +
-      '<button class="btn" data-act="ocr-run">重新识别</button>' +
-      '<button class="btn" data-act="ocr-add">+ 手动加一行</button>' +
-    '</div>' +
-    '<div id="impPreview"></div>';
-
-  var f = document.getElementById('ocrFile');
-  if(f) f.addEventListener('change', function(){
-    var file = f.files && f.files[0];
-    if(!file) return;
-    var rd = new FileReader();
-    rd.onload = function(){
-      ocrImage = rd.result;
-      document.getElementById('ocrPrev').innerHTML = '<img class="thumb" src="' + ocrImage + '" alt="课表预览">';
-      startOcr();
-    };
-    rd.readAsDataURL(file);
-  });
-
-  if(ocrCourses.length) renderOcrList();
+  // 图片识别已下线：彩色课表截图的 OCR 无法可靠还原节次，改用粘贴文字 / JSON。
+  impMode = 'text';
+  renderImpPane();
 }
 
 /* ---------------- 图片识别 ---------------- */
@@ -1492,7 +1468,12 @@ function buildFromOcr(words){
   function cx(w){ return (w.x0 + w.x1) / 2; }
   function cy(w){ return (w.y0 + w.y1) / 2; }
 
-  /* 1. 认表头「周X」，用它们拟合 7 列的横坐标 */
+  /* 1. 找 7 列的横坐标：周X → 单字星期一..日 → 顶部日期行 → 均分兜底 */
+  var W = 0, H = 0;
+  ws.forEach(function(w){ if(w.x1 > W) W = w.x1; if(w.y1 > H) H = w.y1; });
+  var cols = null, headerY = 0;
+
+  /* (a) 周X / 星期X / 礼拜X */
   var pairs = [];
   ws.forEach(function(w){
     var t = w.text.replace(/\s/g, '');
@@ -1502,37 +1483,108 @@ function buildFromOcr(words){
     if(!/^[周星期礼拜导同川期习]{1,2}$/.test(t.slice(0, -1))) return;
     pairs.push({ d: d, x: cx(w), y: cy(w) });
   });
-  if(pairs.length < 2) return [];
+  if(pairs.length >= 4){
+    var byDay = {};
+    pairs.forEach(function(p){ if(!byDay[p.d]) byDay[p.d] = p; });
+    var ds = Object.keys(byDay).map(Number).sort(function(a, b){ return a - b; });
+    if(ds.length >= 4 && ds[ds.length - 1] - ds[0] >= 4){
+      var dA = ds[0], dB = ds[ds.length - 1];
+      var g0 = (byDay[dB].x - byDay[dA].x) / (dB - dA);
+      if(g0 > 40){
+        var c00 = byDay[dA].x - (dA - 1) * g0;
+        cols = []; for(var q0 = 0; q0 < 7; q0++) cols.push(c00 + q0 * g0);
+        var hy0 = 0; ds.forEach(function(d){ hy0 += byDay[d].y; }); headerY = hy0 / ds.length;
+      }
+    }
+  }
 
-  var band = {}, best = null;
-  pairs.forEach(function(p){ var k = Math.round(p.y / 12); (band[k] = band[k] || []).push(p); });
-  Object.keys(band).forEach(function(k){ if(!best || band[k].length > best.length) best = band[k]; });
-  if(!best || best.length < 2) return [];
+  /* (b) 表头只有一个字的「一 二 三 四 五 六 日」 */
+  if(!cols){
+    var singles = [];
+    ws.forEach(function(w){
+      var t = w.text.trim();
+      if(t.length !== 1) return;
+      var d = DK[t];
+      if(!d) return;
+      if(cy(w) > H * 0.6) return;
+      singles.push({ d: d, x: cx(w), y: cy(w) });
+    });
+    var sband = [], scur = [];
+    singles.slice().sort(function(a, b){ return a.y - b.y; }).forEach(function(p){
+      if(!scur.length || Math.abs(p.y - scur[scur.length - 1].y) < 16) scur.push(p);
+      else { sband.push(scur); scur = [p]; }
+    });
+    if(scur.length) sband.push(scur);
+    sband = sband.filter(function(b){ return b.length >= 5; });
+    sband.sort(function(a, b){ return b.length - a.length; });
+    if(sband.length){
+      var use = sband[0], uniq = {};
+      use.forEach(function(p){ if(!uniq[p.d]) uniq[p.d] = p; });
+      var dd = Object.keys(uniq).map(Number).sort(function(a, b){ return a - b; });
+      if(dd.length >= 5){
+        var g1 = (uniq[dd[dd.length - 1]].x - uniq[dd[0]].x) / (dd[dd.length - 1] - dd[0]);
+        if(g1 > 40){
+          var c11 = uniq[dd[0]].x - (dd[0] - 1) * g1;
+          cols = []; for(var q1 = 0; q1 < 7; q1++) cols.push(c11 + q1 * g1);
+          var hy1 = 0; use.forEach(function(p){ hy1 += p.y; }); headerY = hy1 / use.length;
+        }
+      }
+    }
+  }
 
-  var headerY = 0;
-  best.forEach(function(p){ headerY += p.y; });
-  headerY = headerY / best.length;
+  /* (c) 表头上方那行日期数字（07 08 09 10 11 12 13） */
+  if(!cols){
+    var nums = [];
+    ws.forEach(function(w){
+      var t = w.text.trim();
+      if(!/^\d{2}$/.test(t)) return;
+      if(cy(w) > H * 0.5) return;
+      var v = +t;
+      if(v < 1 || v > 31) return;
+      nums.push({ v: v, x: cx(w), y: cy(w) });
+    });
+    var nband = [], ncur = [];
+    nums.slice().sort(function(a, b){ return a.y - b.y; }).forEach(function(p){
+      if(!ncur.length || Math.abs(p.y - ncur[ncur.length - 1].y) < 14) ncur.push(p);
+      else { nband.push(ncur); ncur = [p]; }
+    });
+    if(ncur.length) nband.push(ncur);
+    nband = nband.filter(function(b){ return b.length >= 6; });
+    nband.sort(function(a, b){ return b.length - a.length; });
+    if(nband.length){
+      var row = nband[0].slice().sort(function(a, b){ return a.x - b.x; });
+      if(row.length > 7) row = row.slice(row.length - 7);
+      if(row.length === 7){
+        var g2 = (row[6].x - row[0].x) / 6;
+        if(g2 > 40){ cols = row.map(function(p){ return p.x; }); headerY = row[0].y; }
+      }
+    }
+  }
 
-  var byDay = {};
-  best.forEach(function(p){ if(!byDay[p.d]) byDay[p.d] = p; });
-  var ds = Object.keys(byDay).map(Number).sort(function(a, b){ return a - b; });
-  if(ds.length < 2) return [];
-  var dA = ds[0], dB = ds[ds.length - 1];
-  if(dB - dA < 2) return [];
-  var gap = (byDay[dB].x - byDay[dA].x) / (dB - dA);
+  /* (d) 实在认不出表头，就按内容宽度均分 7 列 */
+  if(!cols){
+    var body = ws.filter(function(w){ return cy(w) > H * 0.15; });
+    if(body.length < 20) return [];
+    var xa = 1e9, xb = 0;
+    body.forEach(function(w){ if(w.x0 < xa) xa = w.x0; if(w.x1 > xb) xb = w.x1; });
+    var wd = xb - xa;
+    if(wd < 300) return [];
+    var g3 = wd / 7.8;
+    cols = []; for(var q2 = 0; q2 < 7; q2++) cols.push(xa + wd * 0.09 + q2 * g3);
+    headerY = H * 0.1;
+  }
+
+  var gap = Math.abs(cols[1] - cols[0]);
   if(!gap || gap < 40) return [];
-  var c0 = byDay[dA].x - (dA - 1) * gap;
-  var cols = [];
-  for(var ci = 0; ci < 7; ci++) cols[ci] = c0 + ci * gap;
 
-  /* 2. 左栏的节次数字 → 线性拟合每一节的纵坐标 */
+  /* 2. 左栏的节次数字 → 拟合每一节的纵坐标 */
   var leftEdge = cols[0] - gap * 0.5;
   var anchors = [], seenN = {};
   ws.forEach(function(w){
     var t = w.text.trim();
     if(!/^\d{1,2}$/.test(t)) return;
     if(cx(w) >= leftEdge) return;
-    if(cy(w) <= headerY + 4) return;
+    if(cy(w) <= headerY) return;
     var n = +t;
     if(n < 1 || n > 14 || seenN[n]) return;
     seenN[n] = 1;
@@ -1550,79 +1602,89 @@ function buildFromOcr(words){
     slope = (fl.y - f0.y) / ((fl.n - f0.n) || 1);
   }
   if(!slope) return [];
+  var abS = Math.abs(slope);
   var base = (sy - slope * sn) / anchors.length;
 
-  function rowOf(y){
-    var n = Math.round((y - base) / slope);
-    if(n < 1 || n > 14) return null;
-    if(Math.abs(y - (base + slope * n)) > Math.abs(slope) * 0.55) return null;
-    return n;
-  }
-
-  /* 3. 每个词按中心点丢进格子 */
-  var cells = {}, order = [];
+  /* 3. 每个词按横坐标归列 */
+  var byCol = [];
+  for(var q3 = 0; q3 < 7; q3++) byCol.push([]);
   ws.forEach(function(w){
-    if(Math.abs(cy(w) - headerY) < Math.abs(slope) * 0.45) return;
+    if(cy(w) < headerY + abS * 0.5) return;
     if(cx(w) < leftEdge) return;
     var k = -1, kd = 1e9;
-    for(var i = 0; i < 7; i++){ var dd = Math.abs(cx(w) - cols[i]); if(dd < kd){ kd = dd; k = i; } }
-    if(k < 0 || kd > gap * 0.55) return;
-    var n = rowOf(cy(w));
-    if(!n) return;
-    var key = n + '-' + k;
-    if(!cells[key]){ cells[key] = []; order.push(key); }
-    cells[key].push(w);
+    for(var i = 0; i < 7; i++){ var dd2 = Math.abs(cx(w) - cols[i]); if(dd2 < kd){ kd = dd2; k = i; } }
+    if(k < 0 || kd > gap * 0.6) return;
+    byCol[k].push(w);
   });
 
-  /* 4. 格子内按「视觉行」切分，最后一行像教室就当天教室 */
-  var ROOM = /^([\u4e00-\u9fa5]{1,6}(?:楼|馆|室|场|厅|房|教)[A-Za-z]?\d{0,4}|教[A-Za-z]?\d{0,4}|[\u4e00-\u9fa5]{0,2}[A-Za-z]\d{2,4}|[A-Za-z]\d{2,4}|[\u4e00-\u9fa5]{0,2}\d{2,4}|\d{2,4})$/;
-  function isRoom(t){
-    if(t.length > 12 || t.length < 2) return false;
-    return ROOM.test(t);
-  }
-
+  /* 4. 每列内先聚成视觉行，再按纵向空隙切成「课块」，块高决定连堂节数 */
   var out = [];
-  order.sort(function(a, b){
-    var x = a.split('-'), y = b.split('-');
-    return (+x[1]) - (+y[1]) || (+x[0]) - (+y[0]);
-  });
-
-  order.forEach(function(key){
-    var arr = cells[key].slice().sort(function(a, b){ return a.y0 - b.y0 || a.x0 - b.x0; });
+  byCol.forEach(function(arr, k){
+    if(arr.length < 2) return;
+    arr.sort(function(a, b){ return a.y0 - b.y0 || a.x0 - b.x0; });
     var lines = [];
     arr.forEach(function(w){
       var ln = lines[lines.length - 1];
-      if(ln && Math.abs(w.y0 - ln.y) < 14){
+      if(ln && Math.abs(w.y0 - ln.y0) < 12){
         ln.words.push(w);
+        if(w.y1 > ln.y1) ln.y1 = w.y1;
       }else{
-        lines.push({ y: w.y0, words: [w] });
+        lines.push({ y0: w.y0, y1: w.y1, words: [w] });
       }
     });
-    var texts = lines.map(function(ln){
-      return ln.words.slice().sort(function(a, b){ return a.x0 - b.x0; })
-                     .map(function(w){ return w.text; }).join('')
-                     .replace(/[·・,，。；;、|]/g, '');
+    var blocks = [];
+    lines.forEach(function(ln){
+      var b = blocks[blocks.length - 1];
+      if(b && (ln.y0 - b.y1) < abS * 0.5){
+        b.lines.push(ln);
+        if(ln.y1 > b.y1) b.y1 = ln.y1;
+      }else{
+        blocks.push({ y0: ln.y0, y1: ln.y1, lines: [ln] });
+      }
     });
 
-    var room = '', teacher = '', name = '';
-    for(var i = texts.length - 1; i >= 0; i--){
-      var t = texts[i];
-      if(!t) continue;
-      if(!room && i > 0 && isRoom(t)){ room = t; texts[i] = ''; continue; }
-      if(!teacher && /^[\u4e00-\u9fa5]{2,3}(老师|教授|讲师|助教)$/.test(t)){ teacher = t; texts[i] = ''; continue; }
-      break;
-    }
-    name = texts.join('').replace(/\s/g, '');
-    if(!room){
-      var mr = name.match(/([A-Za-z]\d{2,4}|\d{3,4})$/);
-      if(mr && name.length > mr[1].length){ room = mr[1]; name = name.slice(0, name.length - room.length); }
-    }
-    name = name.replace(/^[（(\s]+/, '').replace(/[）)\s]+$/, '');
-    if(name.length < 2) return;
-    if(/^(节次|课程|星期|时间|上午|下午|晚上|备注|周次)/.test(name)) return;
+    blocks.forEach(function(b){
+      var texts = b.lines.map(function(ln){
+        return ln.words.slice().sort(function(a, c){ return a.x0 - c.x0; })
+                       .map(function(w){ return w.text; }).join('')
+                       .replace(/[\s·・,，。；;、|]/g, '');
+      }).filter(function(t){ return !!t; });
+      if(!texts.length) return;
+      var full = texts.join('');
+      if(full.length < 2) return;
 
-    var sp = key.split('-');
-    out.push({ name: name, day: (+sp[1]) + 1, start: +sp[0], span: 1, room: room, teacher: teacher, weeks: '' });
+      var name = '', room = '', teacher = '';
+      var reP = /[（(]([^）)]*)[）)]/g, mm2, groups = [];
+      while((mm2 = reP.exec(full))){ groups.push({ text: mm2[1], i: mm2.index, len: mm2[0].length }); }
+      var g = null;
+      for(var gi = groups.length - 1; gi >= 0; gi--){ if(/\d/.test(groups[gi].text)){ g = groups[gi]; break; } }
+
+      if(g){
+        var after = full.slice(g.i + g.len);
+        var ah = (after.match(/^[\u4e00-\u9fa5]{2,4}/) || [''])[0];
+        if(ah) teacher = ah;
+        name = full.slice(0, g.i) + after.slice(ah.length);
+        room = g.text.replace(/^\s*\d+\s*[-—~]\s*/, '').trim();
+        if(room.length > 12) room = (room.match(/\d{2,4}\s*$/) || [''])[0].trim();
+      }else{
+        name = full;
+        var mr = name.match(/([\u4e00-\u9fa5]{0,2}[A-Za-z]\d{2,4}|[\u4e00-\u9fa5]{0,2}\d{3,4})$/);
+        if(mr && name.length > mr[1].length){ room = mr[1]; name = name.slice(0, name.length - room.length); }
+      }
+
+      name = name.replace(/[（(][^）)]*[）)]\s*$/, '')
+                 .replace(/^[（(\s]+/, '')
+                 .replace(/[）)\s]+$/, '');
+      if(name.length < 2) return;
+      if(/^(节次|课程|星期|时间|上午|下午|晚上|备注|周次|全部|下载)/.test(name)) return;
+
+      var n0 = Math.round((b.y0 - base) / slope) + 1;
+      var span = Math.max(1, Math.round((b.y1 - b.y0) / abS));
+      if(n0 < 1) n0 = 1;
+      if(n0 > 14) return;
+      if(span > 4) span = Math.max(1, Math.round((b.y1 - b.y0) / abS));
+      out.push({ name: name, day: k + 1, start: n0, span: span, room: room, teacher: teacher, weeks: '' });
+    });
   });
 
   /* 5. 同一天连续两节同名同教室 → 合并成连堂 */
